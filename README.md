@@ -1,15 +1,27 @@
 # Cozyla Bridge (Rust)
 
-Pulls Cozyla via proven REST API.
+Pulls Cozyla calendar (local + google-synced) and meal-plan groceries via the proven REST API.
+
+## Sign-in
+
+Session token is at `/var/lib/hermes/cozyla-bridge/session.env` (600, never committed).
+
+Sign-in is `POST users/cozUsers/signIn` with RSA-PKCS#1 v1.5 encrypted password using the APK's `RSA_Public_Key.pem`.
 
 ## Endpoints
 
-- POST calendar/mobile/queryByTimeRange
-- GET mealplan/groceryTab/listGroceryTabs
-- GET mealplan/grocery/listTabGroceries
+- `POST calendar/mobile/queryByTimeRange` — string dates `yyyyMMddTHHmmssZ`, `sorts START_TIME/CREATE_TIME`, `pageSize 200`, `expandCrossDay:true`, `timezone America/New_York`
+- `GET mealplan/groceryTab/listGroceryTabs`
+- `GET mealplan/grocery/listTabGroceries`
 
 ## Build
 
-nix-shell -p cargo rustc pkg-config openssl --run "cargo build --release"
+```bash
+nix-shell -p cargo rustc pkg-config openssl --run "cargo build --release && ./target/release/cozyla-bridge"
+```
 
-Output: bridge_out.json
+Output: `/var/lib/hermes/cozyla-bridge/bridge_out.json`
+
+## Security
+
+Never commit `session.env`, credentials, or token. `.gitignore` covers it.
