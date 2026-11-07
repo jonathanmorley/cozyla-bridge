@@ -1,0 +1,8 @@
+target/
+*.env
+session.env
+credentials.txt
+bridge_out.json
+members.json
+grocery_tabs.json
+query_week.json
