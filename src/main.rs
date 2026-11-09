@@ -161,6 +161,131 @@ fn copy(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+const GROCERY_WRITE_PATH: &str = "mealplan/grocery/updateGroceryItem";
+
+/// Exact body for the grocery-item status write. Key order matches the proven
+/// wire format (decompiled client): deviceUid, groceryItemUid, status, loginClient.
+/// serde_json is built with preserve_order so json! keeps insertion order.
+fn grocery_write_body(device_uid: &str, grocery_item_uid: &str, status: &str) -> Value {
+    json!({"deviceUid": device_uid, "groceryItemUid": grocery_item_uid, "status": status, "loginClient": "APP"})
+}
+
+/// One write. client=None is the dry-run path: with no client, no HTTP call is
+/// physically possible — the method/URL/body are printed and we return.
+fn grocery_write(
+    client: Option<&reqwest::blocking::Client>,
+    base: &str,
+    token: &str,
+    device_uid: &str,
+    grocery_item_uid: &str,
+    status: &str,
+) -> Result<Value> {
+    let body = grocery_write_body(device_uid, grocery_item_uid, status);
+    let url = format!("{}{}", base, GROCERY_WRITE_PATH);
+    let Some(client) = client else {
+        println!("DRY-RUN (add --apply to send)");
+        println!("  POST {}", url);
+        println!("  body: {}", serde_json::to_string(&body)?);
+        return Ok(body);
+    };
+    let resp = client.post(&url).headers(headers(token)).json(&body).send()
+        .with_context(|| format!("POST {}", GROCERY_WRITE_PATH))?;
+    let http = resp.status();
+    let text = resp.text().with_context(|| format!("reading {}", GROCERY_WRITE_PATH))?;
+    if http.as_u16() == 503 {
+        anyhow::bail!("503 on {} — edge rate-limit/cooldown; retry later", GROCERY_WRITE_PATH);
+    }
+    if http.as_u16() == 401 {
+        anyhow::bail!("401 on {} — token expired; re-run set-session.sh in {} before retrying", GROCERY_WRITE_PATH, BRIDGE_DIR);
+    }
+    let v: Value = serde_json::from_str(&text).with_context(|| format!("parse {}: {}", GROCERY_WRITE_PATH, &text[..text.len().min(120)]))?;
+    let code = v.get("code").and_then(|c| c.as_str()).map(|s| s.to_string())
+        .or(v.get("code").and_then(|c| c.as_i64()).map(|i| i.to_string())).unwrap_or_default();
+    if code == "101" {
+        anyhow::bail!("{} -> code 101: token expired; re-run set-session.sh in {}", GROCERY_WRITE_PATH, BRIDGE_DIR);
+    }
+    if code != "0" {
+        let msg = v.get("message").and_then(|m| m.as_str()).unwrap_or("?");
+        anyhow::bail!("{} -> code {} {}", GROCERY_WRITE_PATH, code, msg);
+    }
+    println!("updated item {}: status now {}", grocery_item_uid, status);
+    if let Some(data) = v.get("data") {
+        println!("  content: {}", data.get("content").and_then(|c| c.as_str()).unwrap_or(""));
+        println!("  lastUpdateTime: {}", data.get("lastUpdateTime").and_then(|c| c.as_str()).unwrap_or(""));
+    }
+    Ok(v)
+}
+
+/// Normalize grocery items for CLI output so every item always exposes exactly
+/// groceryItemUid, name, tabName and status (Daisy needs names -> uids).
+/// Raw API fields are appended after the normalized keys.
+fn normalize_grocery_items(items: &[Value], tab_name: &str) -> Vec<Value> {
+    items.iter().map(|it| {
+        let mut o = json!({
+            "groceryItemUid": it.get("groceryItemUid").cloned().unwrap_or(Value::Null),
+            "name": it.get("groceryName").or_else(|| it.get("name")).cloned().unwrap_or(Value::Null),
+            "tabName": tab_name,
+            "status": it.get("status").cloned().unwrap_or(Value::Null),
+        });
+        if let (Some(dst), Some(src)) = (o.as_object_mut(), it.as_object()) {
+            for (k, v) in src { if !dst.contains_key(k) { dst.insert(k.clone(), v.clone()); } }
+        }
+        o
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_body_exact_key_order_and_values() {
+        assert_eq!(serde_json::to_string(&grocery_write_body("dev-1", "item-1", "purchased")).unwrap(),
+            r#"{"deviceUid":"dev-1","groceryItemUid":"item-1","status":"purchased","loginClient":"APP"}"#);
+        assert_eq!(serde_json::to_string(&grocery_write_body("dev-1", "item-2", "pending")).unwrap(),
+            r#"{"deviceUid":"dev-1","groceryItemUid":"item-2","status":"pending","loginClient":"APP"}"#);
+    }
+
+    #[test]
+    fn login_client_is_always_app() {
+        let s = serde_json::to_string(&grocery_write_body("d", "u", "purchased")).unwrap();
+        assert!(s.ends_with(r#""loginClient":"APP"}"#));
+        assert!(s.contains(r#""loginClient":"APP""#));
+        assert_eq!(s.matches("loginClient").count(), 1);
+    }
+
+    #[test]
+    fn write_url_is_the_proven_endpoint() {
+        assert_eq!(GROCERY_WRITE_PATH, "mealplan/grocery/updateGroceryItem");
+    }
+
+    #[test]
+    fn dry_run_makes_no_http_call() {
+        // client=None: network reachability is irrelevant, nothing can be sent.
+        let v = grocery_write(None, "http://127.0.0.1:1/", "raw-token", "dev", "uid-1", "purchased")
+            .expect("dry run must succeed without any HTTP call");
+        assert!(serde_json::to_string(&v).unwrap().contains(r#""groceryItemUid":"uid-1""#));
+    }
+
+    #[test]
+    fn normalize_exposes_uid_name_tab_status() {
+        let items = vec![json!({"groceryName": "Milk", "status": "pending", "groceryItemUid": "u-9"})];
+        let out = normalize_grocery_items(&items, "Aldi");
+        let o = &out[0];
+        assert_eq!(o.get("groceryItemUid").and_then(|v| v.as_str()), Some("u-9"));
+        assert_eq!(o.get("name").and_then(|v| v.as_str()), Some("Milk"));
+        assert_eq!(o.get("tabName").and_then(|v| v.as_str()), Some("Aldi"));
+        assert_eq!(o.get("status").and_then(|v| v.as_str()), Some("pending"));
+    }
+
+    #[test]
+    fn normalize_keeps_raw_fields_after_normalized_ones() {
+        let items = vec![json!({"mealList": [1, 2]})];
+        let out = serde_json::to_string(&normalize_grocery_items(&items, "Aldi")).unwrap();
+        assert!(out.find("mealList").unwrap() > out.find("status").unwrap(), "raw fields after normalized keys");
+    }
+}
+
 fn usage() -> ! {
     eprintln!("usage:
   cozyla-bridge                         full pull (events -1d..+14d, groceries, chores) -> bridge_out.json
@@ -168,6 +293,11 @@ fn usage() -> ! {
                                         events; defaults to the full-run window
   cozyla-bridge groceries [TAB-NAME] [--json]
                                         grocery tabs (all, or one) with items
+                                        (every item: groceryItemUid | name | status)
+  cozyla-bridge groceries buy <groceryItemUid> [--apply]
+                                        set status purchased; dry-run without --apply
+  cozyla-bridge groceries unbuy <groceryItemUid> [--apply]
+                                        set status pending; dry-run without --apply
   cozyla-bridge chores [--json]         chore/routine/reward state for today (Eastern)");
     exit(2);
 }
@@ -210,33 +340,63 @@ fn main() -> Result<()> {
             Ok(())
         }
         "groceries" => {
-            let tab = args.get(2).filter(|a| !a.starts_with("--"));
-            let tab_list = tabs_list(&client, &base, &token, &device_uid)?;
-            let mut out: serde_json::Map<String, Value> = serde_json::Map::new();
-            for t in &tab_list {
-                let tid = t.get("groceryTabId").and_then(|v| v.as_i64()).unwrap_or(0);
-                let name = t.get("tabName").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if let Some(want) = tab {
-                    if !name.eq_ignore_ascii_case(want) { continue; }
-                }
-                let items = tab_groceries(&client, &base, &token, &device_uid, tid)?;
-                out.insert(name, items);
-            }
-            if json_out {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
-                let keys: Vec<&String> = out.keys().collect();
-                for name in keys {
-                    let items = out.get(name).and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                    let pending: Vec<&Value> = items.iter().filter(|it| it.get("status").and_then(|s| s.as_str()) == Some("pending")).collect();
-                    let purchased = items.iter().filter(|it| it.get("status").and_then(|s| s.as_str()) == Some("purchased")).count();
-                    println!("{}: {} items ({} pending, {} purchased)", name, items.len(), pending.len(), purchased);
-                    for it in pending {
-                        println!("  - {}", it.get("groceryName").and_then(|v| v.as_str()).unwrap_or(""));
+            let rest: Vec<&String> = args.iter().skip(2).collect();
+            let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
+            let uid = rest.get(1)
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .unwrap_or("");
+            let status = if sub == "buy" { "purchased" } else { "pending" };
+            match if sub == "buy" || sub == "unbuy" { sub } else { "" } {
+                "buy" | "unbuy" => {
+                    if uid.is_empty() {
+                        bail!("usage: cozyla-bridge groceries {} <groceryItemUid> [--apply]", sub);
                     }
+                    let apply = rest.iter().any(|a| a.as_str() == "--apply");
+                    let client_opt = if apply { Some(&client) } else { None };
+                    grocery_write(client_opt, &base, &token, &device_uid, uid, status)?;
+                    if !apply {
+                        eprintln!("no --apply: nothing was sent (dry run)");
+                    }
+                    Ok(())
+                }
+                "" => {
+                    let tab = rest.first().filter(|a| !a.starts_with("--")).map(|s| s.as_str());
+                    let tab_list = tabs_list(&client, &base, &token, &device_uid)?;
+                    let mut out: serde_json::Map<String, Value> = serde_json::Map::new();
+                    for t in &tab_list {
+                        let tid = t.get("groceryTabId").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let name = t.get("tabName").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if let Some(want) = tab {
+                            if !name.eq_ignore_ascii_case(want) { continue; }
+                        }
+                        let items = tab_groceries(&client, &base, &token, &device_uid, tid)?;
+                        let norm = Value::Array(normalize_grocery_items(items.as_array().map(|a| a.as_slice()).unwrap_or(&[]), &name));
+                    out.insert(name, norm);
+                    }
+                    if json_out {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        let keys: Vec<&String> = out.keys().collect();
+                        for name in keys {
+                            let items = out.get(name).and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                            let pending = items.iter().filter(|it| it.get("status").and_then(|s| s.as_str()) == Some("pending")).count();
+                            let purchased = items.iter().filter(|it| it.get("status").and_then(|s| s.as_str()) == Some("purchased")).count();
+                            println!("{}: {} items ({} pending, {} purchased)", name, items.len(), pending, purchased);
+                            for it in &items {
+                                println!("  {} | {} | {}",
+                                    it.get("groceryItemUid").and_then(|v| v.as_str()).unwrap_or(""),
+                                    it.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                    it.get("status").and_then(|v| v.as_str()).unwrap_or(""));
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                other => {
+                    bail!("unknown groceries subcommand: {:?} — want a TAB-NAME, or buy/unbuy <groceryItemUid>", other);
                 }
             }
-            Ok(())
         }
         "chores" => {
             let chores = pull_chores(&client, &base, &token, &device_uid)?;

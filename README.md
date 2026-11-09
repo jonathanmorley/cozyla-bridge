@@ -22,6 +22,12 @@ nix-shell -p cargo rustc pkg-config openssl --run "cargo build --release && ./ta
 
 Output: `/var/lib/hermes/cozyla-bridge/bridge_out.json`
 
+## Grocery writes
+
+`cozyla-bridge groceries buy <groceryItemUid>` (or `unbuy`) sets item status
+purchased/pending via `POST mealplan/grocery/updateGroceryItem`. Without
+`--apply` it is a dry run: method, URL and body are printed, nothing is sent.
+
 ## Security
 
 Never commit `session.env`, credentials, or token. `.gitignore` covers it.
