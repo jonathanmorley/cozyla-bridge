@@ -9,6 +9,12 @@ use std::path::PathBuf;
 
 const BRIDGE_DIR: &str = "/var/lib/hermes/cozyla-bridge";
 
+// Keep the hermes default, but let a packaged build use its own 600 session
+// file and output directory without baking a host path into the binary.
+fn bridge_dir() -> PathBuf {
+    PathBuf::from(env::var("COZYLA_BRIDGE_DIR").unwrap_or_else(|_| BRIDGE_DIR.into()))
+}
+
 fn load_session(path: &str) -> Result<HashMap<String, String>> {
     let mut map = HashMap::new();
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path))?;
@@ -174,7 +180,7 @@ fn usage() -> ! {
 
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
-    let session_path = PathBuf::from(BRIDGE_DIR).join("session.env");
+    let session_path = bridge_dir().join("session.env");
     let env = load_session(session_path.to_str().unwrap())?;
     if !env.contains_key("TOKEN") { bail!("missing TOKEN in session.env"); }
     let token = env.get("TOKEN").cloned().unwrap();
@@ -264,7 +270,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         "-h" | "--help" | "help" => {
-            eprintln!("cozyla-bridge: Cozyla display read-only bridge (session from {}/session.env)", BRIDGE_DIR);
+            eprintln!("cozyla-bridge: Cozyla display read-only bridge (session from {}/session.env)", bridge_dir().display());
             usage();
         }
         other => {
@@ -282,7 +288,7 @@ fn run_full(
     args: &[String],
 ) -> Result<()> {
     let _ = args;
-    let bridge_dir = PathBuf::from(BRIDGE_DIR);
+    let bridge_dir = bridge_dir();
     let out_path = bridge_dir.join("bridge_out.json");
     let now = Utc::now();
     let utc_now_start = Utc.with_ymd_and_hms(now.year(), now.month(), now.day(), 0, 0, 0).unwrap();

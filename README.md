@@ -14,13 +14,23 @@ Sign-in is `POST users/cozUsers/signIn` with RSA-PKCS#1 v1.5 encrypted password 
 - `GET mealplan/groceryTab/listGroceryTabs`
 - `GET mealplan/grocery/listTabGroceries`
 
-## Build
+## Run and build with Nix
 
 ```bash
-nix-shell -p cargo rustc pkg-config openssl --run "cargo build --release && ./target/release/cozyla-bridge"
+nix run github:jonathanmorley/cozyla-bridge -- chores --json
+nix build github:jonathanmorley/cozyla-bridge
 ```
 
-Output: `/var/lib/hermes/cozyla-bridge/bridge_out.json`
+The session file defaults to `/var/lib/hermes/cozyla-bridge/session.env` for the
+existing hermes install. Set `COZYLA_BRIDGE_DIR` to a directory holding your own
+600 `session.env` to run a packaged build elsewhere; `bridge_out.json` is written
+there too. Never commit that directory.
+
+Development build:
+
+```bash
+nix develop -c cargo build --release
+```
 
 ## Security
 
